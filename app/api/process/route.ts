@@ -34,7 +34,9 @@ export async function POST(request: Request) {
     // Base args
     ffmpegArgs.push(
       '-i', videoUrl,
-      '-preset', 'fast',
+      '-preset', 'veryfast', // use veryfast instead of fast to save memory
+      '-threads', '1',       // strict limit on threading
+      '-max_muxing_queue_size', '1024', // reduce memory buffering for streams
       '-g', '48', // keyframe interval
       '-sc_threshold', '0',
     );
