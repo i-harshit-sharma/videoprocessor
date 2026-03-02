@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { spawn } from 'child_process';
 import path from 'path';
 import fs from 'fs';
+import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
 
 export async function POST(request: Request) {
   try {
@@ -127,19 +128,100 @@ export async function POST(request: Request) {
       }
     });
 
-    ffmpegProcess.on('close', (code) => {
+    ffmpegProcess.on('close', async (code) => {
       if (code === 0) {
-        updateStatus({
-          status: 'success',
-          message: 'Video processed successfully',
-          playlistUrl: `/processed/${videoId}/master.m3u8`,
-          progress: 100
-        });
+        try {
+          // 1. Upload to R2
+          await updateStatus({
+            status: 'processing',
+            message: 'Uploading processed video to R2...',
+            progress: 99
+          });
+
+          const S3 = new S3Client({
+            region: "auto",
+            endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+            credentials: {
+                accessKeyId: process.env.R2_ACCESS_KEY_ID!,
+                secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
+            },
+          });
+
+          // Read all files in the output directory
+          const files = await fs.promises.readdir(outputDir);
+          
+          for (const file of files) {
+            if (file === 'status.json') continue;
+            
+            const filePath = path.join(outputDir, file);
+            const fileContent = await fs.promises.readFile(filePath);
+            
+            let contentType = 'application/octet-stream';
+            if (file.endsWith('.m3u8')) contentType = 'application/vnd.apple.mpegurl';
+            else if (file.endsWith('.ts')) contentType = 'video/MP2T';
+
+            const uploadFileName = `processed/${videoId}/${file}`;
+
+            const command = new PutObjectCommand({
+                Bucket: process.env.R2_BUCKET_NAME!,
+                Key: uploadFileName,
+                Body: fileContent,
+                ContentType: contentType,
+            });
+
+            await S3.send(command);
+          }
+
+          // 2. Call Webhook
+          try {
+            await fetch('https://runner.requestcatcher.com/', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ videoId, status: 'success' })
+            });
+          } catch (webhookError) {
+            console.error('Webhook failed:', webhookError);
+          }
+
+          // 3. Mark success locally
+          updateStatus({
+            status: 'success',
+            message: 'Video processed and uploaded to R2 successfully',
+            playlistUrl: `/processed/${videoId}/master.m3u8`,
+            progress: 100
+          });
+
+        } catch (uploadError: any) {
+          console.error("Upload error:", uploadError);
+          updateStatus({
+            status: 'error',
+            error: `Failed to upload to R2: ${uploadError.message}`
+          });
+          
+          // Call Webhook with error
+          try {
+            await fetch('https://runner.requestcatcher.com/', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ videoId, status: 'error', error: uploadError.message })
+            });
+          } catch (e) {}
+        }
+
       } else {
         updateStatus({
           status: 'error',
           error: `FFmpeg exited with code ${code}`
         });
+
+        // Call Webhook with error
+        try {
+          await fetch('https://runner.requestcatcher.com/', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ videoId, status: 'error', error: `FFmpeg exited with code ${code}` })
+          });
+        } catch (e) {}
       }
     });
     
