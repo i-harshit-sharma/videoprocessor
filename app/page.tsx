@@ -51,7 +51,15 @@ export default function Home() {
               setActiveVideoId(null);
             }
           } else if (res.status === 404) {
-            // Wait for it
+            setStatus('error');
+            setMessage('Video stream not found or has been deleted.');
+            localStorage.removeItem('activeVideoId');
+            setActiveVideoId(null);
+          } else {
+            setStatus('error');
+            setMessage('Failed to fetch status.');
+            localStorage.removeItem('activeVideoId');
+            setActiveVideoId(null);
           }
         } catch (err) {
           console.error('Error polling status:', err);

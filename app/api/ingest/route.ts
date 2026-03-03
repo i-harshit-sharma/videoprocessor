@@ -4,15 +4,48 @@ import path from 'path';
 import fs from 'fs';
 import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
 
-export async function POST(request: Request) {
-  try {
-    const { videoUrl } = await request.json();
+const ALLOWED_ORIGIN = 'https://your-specific-host.com';
 
-    if (!videoUrl) {
-      return NextResponse.json({ error: 'Video URL is required' }, { status: 400 });
+function setCorsHeaders(response: NextResponse) {
+  response.headers.set('Access-Control-Allow-Origin', ALLOWED_ORIGIN);
+  response.headers.set('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  response.headers.set('Access-Control-Allow-Headers', 'Content-Type');
+  return response;
+}
+
+function corsCheck(request: Request) {
+  const origin = request.headers.get('origin');
+  return origin === ALLOWED_ORIGIN;
+}
+
+export async function OPTIONS() {
+  const response = new NextResponse(null, { status: 204 });
+  return setCorsHeaders(response);
+}
+
+export async function POST(request: Request) {
+  if (!corsCheck(request)) {
+    return new NextResponse('Forbidden', { status: 403 });
+  }
+
+  try {
+    const { r2Url, videoId } = await request.json();
+
+    if (!r2Url) {
+      const resp = NextResponse.json({ error: 'R2 URL is required in the body `{ r2Url: "..." }`' }, { status: 400 });
+      return setCorsHeaders(resp);
     }
 
-    const videoId = Date.now().toString();
+    console.log(videoId);
+
+    // Basic validation for Cloudflare R2 URL
+    const r2UrlRegex = /^https:\/\/.*\.r2\.dev\/.*$/i;
+    if (!r2UrlRegex.test(r2Url)) {
+      const resp = NextResponse.json({ error: 'Invalid R2 URL format. Must be a valid Cloudflare R2 storage link.' }, { status: 400 });
+      return setCorsHeaders(resp);
+    }
+
+    // const videoId = Date.now().toString();
     const outputDir = path.join(process.cwd(), 'public', 'processed', videoId);
     const statusFile = path.join(outputDir, 'status.json');
 
@@ -23,7 +56,7 @@ export async function POST(request: Request) {
     // Initial status
     const initialStatus = {
       status: 'starting',
-      message: 'Starting FFmpeg process...',
+      message: 'Starting the processing...',
       progress: 0,
       playlistUrl: '',
       error: ''
@@ -34,7 +67,7 @@ export async function POST(request: Request) {
     
     // Base args
     ffmpegArgs.push(
-      '-i', videoUrl,
+      '-i', r2Url,
       '-preset', 'veryfast', // use veryfast instead of fast to save memory
       '-threads', '1',       // strict limit on threading
       '-max_muxing_queue_size', '1024', // reduce memory buffering for streams
@@ -42,8 +75,38 @@ export async function POST(request: Request) {
       '-sc_threshold', '0',
     );
 
-    let varStreamMap = [];
+    let varStreamMap: string[] = [];
     let streamIndex = 0;
+
+    // Audio extraction
+    ffmpegArgs.push(
+      '-map', '0:a:0?',
+      '-c:a', 'aac',
+      '-b:a', '128k',
+      path.join(outputDir, 'audio.m4a')
+    );
+
+    // Thumbnails for different qualities
+    ffmpegArgs.push(
+      '-map', '0:v:0',
+      '-vframes', '1',
+      '-s', '640x360',
+      path.join(outputDir, 'thumbnail_360p.jpg')
+    );
+
+    ffmpegArgs.push(
+      '-map', '0:v:0',
+      '-vframes', '1',
+      '-s', '854x480',
+      path.join(outputDir, 'thumbnail_480p.jpg')
+    );
+
+    ffmpegArgs.push(
+      '-map', '0:v:0',
+      '-vframes', '1',
+      '-s', '1280x720',
+      path.join(outputDir, 'thumbnail_720p.jpg')
+    );
 
     ffmpegArgs.push(
       '-map', '0:v:0', '-map', '0:a:0?',
@@ -84,7 +147,6 @@ export async function POST(request: Request) {
     const ffmpegProcess = spawn('ffmpeg', ffmpegArgs);
     let totalDuration = 0;
 
-    // Use a small throttle to avoid spamming file writes, though writing async is usually fine.
     const updateStatus = async (data: Partial<typeof initialStatus>) => {
       try {
         const currentData = await fs.promises.readFile(statusFile, 'utf8');
@@ -98,7 +160,6 @@ export async function POST(request: Request) {
     ffmpegProcess.stderr.on('data', (data) => {
       const str = data.toString();
       
-      // Parse duration: Duration: 00:01:23.45
       if (totalDuration === 0) {
         const durationMatch = str.match(/Duration: (\d{2}):(\d{2}):(\d{2}\.\d{2})/);
         if (durationMatch) {
@@ -109,7 +170,6 @@ export async function POST(request: Request) {
         }
       }
 
-      // Parse current time: time=00:00:15.23
       const timeMatch = str.match(/time=(\d{2}):(\d{2}):(\d{2}\.\d{2})/);
       if (timeMatch && totalDuration > 0) {
         const hours = parseInt(timeMatch[1], 10);
@@ -138,16 +198,21 @@ export async function POST(request: Request) {
             progress: 99
           });
 
+          // Ensure env vars are present before proceeding
+          if (!process.env.R2_ACCOUNT_ID || !process.env.R2_ACCESS_KEY_ID || !process.env.R2_SECRET_ACCESS_KEY || !process.env.R2_BUCKET_NAME) {
+             console.error("Missing R2 environment variables");
+             throw new Error("Missing R2 environment variables configuration");
+          }
+
           const S3 = new S3Client({
             region: "auto",
             endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
             credentials: {
-                accessKeyId: process.env.R2_ACCESS_KEY_ID!,
-                secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
+                accessKeyId: process.env.R2_ACCESS_KEY_ID,
+                secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
             },
           });
 
-          // Read all files in the output directory
           const files = await fs.promises.readdir(outputDir);
           
           for (const file of files) {
@@ -159,20 +224,24 @@ export async function POST(request: Request) {
             let contentType = 'application/octet-stream';
             if (file.endsWith('.m3u8')) contentType = 'application/vnd.apple.mpegurl';
             else if (file.endsWith('.ts')) contentType = 'video/MP2T';
+            else if (file.endsWith('.jpg')) contentType = 'image/jpeg';
+            else if (file.endsWith('.m4a')) contentType = 'audio/mp4';
 
             const uploadFileName = `processed/${videoId}/${file}`;
 
             const command = new PutObjectCommand({
-                Bucket: process.env.R2_BUCKET_NAME!,
+                Bucket: process.env.R2_BUCKET_NAME,
                 Key: uploadFileName,
                 Body: fileContent,
                 ContentType: contentType,
             });
 
             await S3.send(command);
+            
+            // Delete the file after successful upload
+            await fs.promises.unlink(filePath);
           }
 
-          // 2. Call Webhook
           try {
             await fetch('https://runner.requestcatcher.com/', {
               method: 'POST',
@@ -183,7 +252,6 @@ export async function POST(request: Request) {
             console.error('Webhook failed:', webhookError);
           }
 
-          // 3. Mark success locally
           updateStatus({
             status: 'success',
             message: 'Video processed and uploaded to R2 successfully',
@@ -198,7 +266,6 @@ export async function POST(request: Request) {
             error: `Failed to upload to R2: ${uploadError.message}`
           });
           
-          // Call Webhook with error
           try {
             await fetch('https://runner.requestcatcher.com/', {
               method: 'POST',
@@ -214,7 +281,6 @@ export async function POST(request: Request) {
           error: `FFmpeg exited with code ${code}`
         });
 
-        // Call Webhook with error
         try {
           await fetch('https://runner.requestcatcher.com/', {
             method: 'POST',
@@ -232,9 +298,11 @@ export async function POST(request: Request) {
       });
     });
 
-    return NextResponse.json({ videoId, message: 'Processing started in background' });
+    const resp = NextResponse.json({ videoId, message: 'Processing started in background' });
+    return setCorsHeaders(resp);
 
   } catch (error: any) {
-    return NextResponse.json({ error: error.message || 'An error occurred' }, { status: 500 });
+    const resp = NextResponse.json({ error: error.message || 'An error occurred' }, { status: 500 });
+    return setCorsHeaders(resp);
   }
 }
